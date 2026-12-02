@@ -66,26 +66,110 @@ const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:req
     about = "Read, request and stop Proofline reviews from a terminal"
 )]
 pub struct Cli {
-    /// Proofline console origin.
-    #[arg(long, global = true, env = "PROOFLINE_BASE_URL", default_value = DEFAULT_ORIGIN)]
-    base_url: String,
+    /// Proofline console origin. [env: `PROOFLINE_BASE_URL`=] [default: <https://proofline.sh>]
+    #[arg(long, global = true)]
+    pub base_url: Option<String>,
 
     /// Organization ID. Required for a token from the environment, except by the
     /// raw mcp bridge; a browser sign-in already names its organization. Native
     /// knowledge, fix and config commands send this target per MCP call; the
     /// server authorizes it. The raw mcp bridge relays each call's own target and
     /// only checks this one against a stored sign-in. Any value given must be a
-    /// UUID.
-    #[arg(long, global = true, env = "PROOFLINE_ORGANIZATION_ID")]
-    org: Option<Uuid>,
+    /// UUID. [env: `PROOFLINE_ORGANIZATION_ID`=]
+    #[arg(long, global = true)]
+    pub org: Option<Uuid>,
 
     /// PEM file of extra root certificates to trust beside the existing
-    /// roots, such as the root of a TLS-inspecting corporate proxy.
-    #[arg(long, global = true, env = "PROOFLINE_CA_CERT", value_name = "FILE")]
-    ca_cert: Option<PathBuf>,
+    /// roots, such as the root of a TLS-inspecting corporate proxy. [env: `PROOFLINE_CA_CERT`=]
+    #[arg(long, global = true, value_name = "FILE")]
+    pub ca_cert: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
+
+    #[arg(skip)]
+    env_resolved: bool,
+}
+
+impl Cli {
+    pub fn is_agent_status(&self) -> bool {
+        matches!(&self.command, Command::Agent(args) if matches!(args.command, agent::AgentCommand::Status(_)))
+    }
+
+    pub fn resolve_environment(&mut self) -> Result<(), clap::Error> {
+        use clap::CommandFactory as _;
+
+        if self.is_agent_status() {
+            return Ok(());
+        }
+
+        if self.base_url.is_none() {
+            self.base_url = match std::env::var_os("PROOFLINE_BASE_URL") {
+                Some(val) => {
+                    let s = val.into_string().map_err(|_| {
+                        Self::command().error(
+                            clap::error::ErrorKind::InvalidUtf8,
+                            "PROOFLINE_BASE_URL must be valid UTF-8",
+                        )
+                    })?;
+                    Some(s)
+                }
+                None => Some(DEFAULT_ORIGIN.to_owned()),
+            };
+        }
+        if self.org.is_none()
+            && let Some(val) = std::env::var_os("PROOFLINE_ORGANIZATION_ID")
+        {
+            let s = val.into_string().map_err(|_| {
+                Self::command().error(
+                    clap::error::ErrorKind::InvalidUtf8,
+                    "PROOFLINE_ORGANIZATION_ID must be valid UTF-8",
+                )
+            })?;
+            let parsed: Uuid = s.parse().map_err(|e| {
+                Self::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("invalid PROOFLINE_ORGANIZATION_ID: {e}"),
+                )
+            })?;
+            self.org = Some(parsed);
+        }
+        if self.ca_cert.is_none()
+            && let Some(val) = std::env::var_os("PROOFLINE_CA_CERT")
+        {
+            if val.is_empty() {
+                return Err(Self::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    "PROOFLINE_CA_CERT must not be empty",
+                ));
+            }
+            self.ca_cert = Some(PathBuf::from(val));
+        }
+        self.env_resolved = true;
+        Ok(())
+    }
+}
+
+pub fn run_agent_status(cli: Cli) -> anyhow::Result<Verdict> {
+    if cli.base_url.is_some() {
+        bail!(
+            "--base-url is not supported for 'agent status' (status is a local, offline diagnostic)"
+        );
+    }
+    if cli.org.is_some() {
+        bail!("--org is not supported for 'agent status' (status is a local, offline diagnostic)");
+    }
+    if cli.ca_cert.is_some() {
+        bail!(
+            "--ca-cert is not supported for 'agent status' (status is a local, offline diagnostic)"
+        );
+    }
+    if let Command::Agent(agent) = cli.command
+        && let agent::AgentCommand::Status(status) = agent.command
+    {
+        return agent::status_run(status.client);
+    }
+    bail!("expected agent status command");
 }
 
 #[derive(Debug, Subcommand)]
@@ -200,23 +284,34 @@ enum CiCommand {
     /// under test and exit by what the checks recorded.
     ///
     /// It reads the deploys of the commit in the repository, keeps those that
-    /// `--environment`, `--task`, `--deployment`, `--run` and `--attempt` select, and waits
-    /// until each has recorded the `--until` check. It then prints one line for
-    /// each deploy and check through `--until`: the checkpoint, its result, the
-    /// checkpoint's gap codes and the deploy's page. Older servers supply
-    /// the deploy-wide gaps for every check. Authentication is as for
-    /// `ci review`, so a GitHub Actions job granted `id-token: write` needs no
-    /// stored secret.
+    /// `--environment`, `--environment-id`, `--aws-run`, `--task`,
+    /// `--deployment`, `--run` and `--attempt` select, and waits until each
+    /// has recorded the `--until` check. It then prints one line for each
+    /// deploy and check through `--until`, and for each later check that
+    /// recorded REGRESSED: the checkpoint, its result, the checkpoint's gap
+    /// codes and the deploy's page. A rollback deploy first gets a line
+    /// naming the deploys it restores and rolls back, and a deploy whose
+    /// newest check found an earlier deploy serving again first gets a
+    /// `rolled back` line. Older servers supply the deploy-wide gaps for every
+    /// check. A last line on stderr names the reason for the exit.
+    /// Authentication is as for `ci review`, so a GitHub Actions job granted
+    /// `id-token: write` needs no stored secret.
     ///
     /// Exit codes:
     ///   0  each check through `--until` recorded HEALTHY with no gap
     ///      on every selected deploy: no regression observed
     ///   3  a selected deploy failed or recorded REGRESSED
     ///   2  not established: a check through `--until` is INCOMPLETE,
-    ///      SUPERSEDED or names a gap, the check is not recorded by `--timeout`, or no
-    ///      selected deploy is recorded
-    ///   1  a usage, authentication or authorization error
-    ///   4  Proofline could not be reached or failed
+    ///      SUPERSEDED or names a gap, a selected deploy is UNVERIFIED,
+    ///      INACTIVE or in an unknown state, a deploy's verification ended
+    ///      before recording the `--until` check, the check is not recorded
+    ///      by `--timeout`, `--timeout` passed before any read answered, no
+    ///      selected deploy is recorded, or the followed run did not succeed
+    ///      and recorded no selected deploy
+    ///   1  a usage, authentication or authorization error, including a
+    ///      reader waiting for its own GitHub Actions run, or a read Proofline
+    ///      still refused with 429 after the retries
+    ///   4  Proofline could not be reached or failed transiently
     #[command(verbatim_doc_comment)]
     Deploy(deploy::CiDeployArgs),
 }
@@ -459,10 +554,17 @@ pub enum Verdict {
 }
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
-pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
+pub async fn run(mut cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
+    if cli.is_agent_status() {
+        return run_agent_status(cli);
+    }
+    if !cli.env_resolved {
+        cli.resolve_environment()?;
+    }
     if let Some(path) = &cli.ca_cert {
         tls::trust(path)?;
     }
+    let org = cli.org;
     if let Command::Review(args) = &cli.command
         && args.schema
     {
@@ -483,7 +585,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         _ => {}
     }
-    let origin = Origin::parse(&cli.base_url)?;
+    let base_url = cli.base_url.as_deref().unwrap_or(DEFAULT_ORIGIN);
+    let origin = Origin::parse(base_url)?;
     match cli.command {
         Command::Completions { shell } => {
             completions(shell, &mut std::io::stdout().lock())?;
@@ -520,15 +623,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             Ok(Verdict::Done)
         }
-        Command::Config(command) => config::run(origin, token, cli.org, command).await,
-        Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Wiki(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Ask(args) => knowledge::run(origin, token, cli.org, args.request()?).await,
+        Command::Config(command) => config::run(origin, token, org, command).await,
+        Command::Fix(command) => knowledge::run(origin, token, org, command.request()?).await,
+        Command::Wiki(command) => knowledge::run(origin, token, org, command.request()?).await,
+        Command::Ask(args) => knowledge::run(origin, token, org, args.request()?).await,
         Command::Architecture { environment_id } => {
             knowledge::run(
                 origin,
                 token,
-                cli.org,
+                org,
                 (
                     "get_architecture_document",
                     serde_json::json!({"environment_id": environment_id}),
@@ -536,9 +639,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
             .await
         }
-        Command::Plan(command) => knowledge::run(origin, token, cli.org, command.request()).await,
+        Command::Plan(command) => knowledge::run(origin, token, org, command.request()).await,
         Command::Reviews(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::json(
                 &api.list_page(
                     args.repository_id,
@@ -549,39 +652,39 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
         }
         Command::Routing { review_id } => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::json(
                 &api.get(api.url_get_review_routing(&review_id.to_string()))
                     .await?,
             )
         }
         Command::Run(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::json(&retained_run(&api, &args).await?)
         }
         Command::Session(command) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::session(&api, command).await
         }
-        Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
+        Command::Agent(args) => agent::run(args, origin).await,
         Command::Login(args) => {
             let http = Http::new(origin)?;
-            login(&http, &args, cli.org, token.is_some())
+            login(&http, &args, org, token.is_some())
                 .await
                 .map(|()| Verdict::Done)
         }
         Command::Logout => logout(&origin, token.is_some())
             .await
             .map(|()| Verdict::Done),
-        Command::Status => status(Http::new(origin)?, token, cli.org)
+        Command::Status => status(Http::new(origin)?, token, org)
             .await
             .map(|()| Verdict::Done),
         Command::Review(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             review(&api, &args).await
         }
         Command::Stop(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             let (raw, stopped) = api.stop_review(args.review_id).await?;
             let mut stdout = std::io::stdout().lock();
             if args.json {
@@ -592,16 +695,16 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Rerun(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::rerun(&api, &args).await
         }
         Command::Scan(args) => {
             let request = scan::request(&args)?;
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             scan::run(&api, &args, &request).await
         }
         Command::History(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::json(
                 &pull_request_runs(&api, &args.repository, args.pr)
                     .await?
@@ -609,28 +712,28 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
         }
         Command::Guidance(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             let (_, repository) = connected_repository(&api, &args).await?;
             tools::json(&api.guidance(repository).await?)
         }
         Command::FixPrompt { finding_id } => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::json(&api.fix_prompt(finding_id).await?)
         }
         Command::Export(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             tools::export(&api, &args).await
         }
         Command::Findings(args) => {
             if let Some(head) = &args.selector.head {
                 git::commit_sha(head)?;
             }
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             findings(&api, &args).await
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let token = credentials::load_token(http.origin(), token, cli.org).await?;
+            let token = credentials::load_token(http.origin(), token, org).await?;
             mcp::run(&http, &token).await?;
             Ok(Verdict::Done)
         }
@@ -639,7 +742,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
+            let result = ci_job(http, token, issuer, &event, org, &args, &commit).await;
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
@@ -656,10 +759,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let issuer = github_actions::Issuer::from_environment();
             let result = async {
                 let api = match (token, issuer) {
-                    (None, Some(issuer)) => {
-                        github_actions::api(http, &issuer, cli.org, None).await?
-                    }
-                    (token, _) => connect(http, token, cli.org).await?,
+                    (None, Some(issuer)) => github_actions::api(http, &issuer, org, None).await?,
+                    (token, _) => connect(http, token, org).await?,
                 };
                 deploy::wait(&api, &args, &commit, reader_run).await
             }
@@ -669,11 +770,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Hooks(args) => hooks::manage(args).await.map(|()| Verdict::Done),
         Command::Coverage(coverage::Command::Upload(args)) => {
             let request = coverage::request(&args).await?;
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let api = connect(Http::new(origin)?, token, org).await?;
             coverage::upload(&api, &args, &request).await?;
             Ok(Verdict::Done)
         }
-        Command::Hook(args) => hooks::run(args, origin, token, cli.org).await,
+        Command::Hook(args) => hooks::run(args, origin, token, org).await,
     }
 }
 
@@ -2574,5 +2675,25 @@ mod tests {
             "flags without help:\n{}",
             missing.join("\n")
         );
+    }
+
+    #[test]
+    fn resolve_environment_preserves_explicit_arguments() {
+        let explicit_org = Uuid::parse_str(ORG).unwrap();
+        let mut cli = Cli::try_parse_from([
+            "proofline",
+            "--base-url",
+            "https://custom.example",
+            "--org",
+            ORG,
+            "--ca-cert",
+            "cert.pem",
+            "status",
+        ])
+        .unwrap();
+        cli.resolve_environment().unwrap();
+        assert_eq!(cli.base_url.as_deref(), Some("https://custom.example"));
+        assert_eq!(cli.org, Some(explicit_org));
+        assert_eq!(cli.ca_cert, Some(PathBuf::from("cert.pem")));
     }
 }
